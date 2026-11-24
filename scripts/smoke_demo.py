@@ -22,6 +22,7 @@ import sys
 import threading
 import urllib.error
 import urllib.request
+import uuid
 from collections import Counter
 
 
@@ -34,6 +35,30 @@ def _request(method: str, url: str, payload: dict | None = None) -> tuple[int, d
         with urllib.request.urlopen(req, timeout=30) as resp:
             body = resp.read().decode()
             return resp.status, json.loads(body) if body else {}
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode())
+
+
+def _stream_upload(base: str, job: str, shard: int, executor: str, text: bytes) -> tuple[int, dict]:
+    """POST one shard through the multipart streaming entry point."""
+    boundary = "----smoke" + uuid.uuid4().hex
+    body = b""
+    for name, value in (("job_id", job), ("shard_id", str(shard)), ("executor_id", executor)):
+        body += (
+            f"--{boundary}\r\nContent-Disposition: form-data; "
+            f'name="{name}"\r\n\r\n{value}\r\n'
+        ).encode()
+    body += (
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"text\"; "
+        f"filename=\"shard-{shard}.txt\"\r\nContent-Type: text/plain\r\n\r\n"
+    ).encode() + text + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(
+        f"{base}/jobs/shards/stream", data=body, method="POST"
+    )
+    req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
         return exc.code, json.loads(exc.read().decode())
 
@@ -78,11 +103,33 @@ def main(base: str) -> None:
         print(f"    shard {sid}: wc file {info['path']} ({info['size_bytes']} B), "
               f"original {info['original_path']}")
 
+    print("2b) streaming upload entry point (multipart, UTF-8, whitespace split)")
+    stream_text = "stream alpha\tstream beta\n中文 词 stream "
+    status, sinfo = _stream_upload(
+        base, "job-demo", 4, "exec-b", stream_text.encode("utf-8")
+    )
+    check(status == 201, "streamed shard 4 accepted")
+    expected.update(stream_text.split())
+    with open(sinfo["original_path"], "rb") as fh:
+        check(fh.read() == stream_text.encode("utf-8"), "streamed original is byte-exact")
+    print(f"    shard 4: wc file {sinfo['path']} ({sinfo['size_bytes']} B)")
+    # A word over 64 KiB is rejected by the stream entry but accepted by JSON.
+    status, long_err = _stream_upload(base, "job-demo", 5, "exec-b", b"w" * 65537)
+    check(status == 400, "stream entry rejects a word longer than 64 KiB")
+    print(f"    rejected: {long_err['detail'][:64]} ...")
+    status, _ = _request(
+        "POST", f"{base}/jobs/shards",
+        {"job_id": "job-demo", "shard_id": 5, "executor_id": "exec-b",
+         "text": "w" * 65537},
+    )
+    check(status == 201, "JSON entry still accepts words longer than 64 KiB")
+    expected.update(["w" * 65537])
+
     print("3) merged word count before decommission")
     status, merged = _request("GET", f"{base}/jobs/job-demo/word-count")
-    check(status == 200 and merged["shards_merged"] == 4, "four shards merged")
+    check(status == 200 and merged["shards_merged"] == 6, "six shards merged")
     check(Counter(merged["word_counts"]) == expected, "totals match expected counts")
-    print("   ", dict(sorted(merged["word_counts"].items())))
+    print("   ", {k: v for k, v in sorted(merged["word_counts"].items()) if len(k) < 20})
 
     print("4) over-budget decommission (budget 0, 3 shards on exec-a)")
     status, dec = _request(
@@ -93,7 +140,7 @@ def main(base: str) -> None:
     check(status == 200 and dec["success"] is False, "handoff refused over budget")
     print(f"    reason: {dec['reason']}")
     _, merged2 = _request("GET", f"{base}/jobs/job-demo/word-count")
-    check(merged2["shards_merged"] == 4, "all shards still mergeable from old locations")
+    check(merged2["shards_merged"] == 6, "all shards still mergeable from old locations")
 
     print("5) successful decommission with adequate budget")
     _, executors = _request("GET", f"{base}/executors")
@@ -115,7 +162,7 @@ def main(base: str) -> None:
 
     print("6) post-decommission merge (source dir already cleared)")
     status, merged3 = _request("GET", f"{base}/jobs/job-demo/word-count")
-    check(status == 200 and merged3["shards_merged"] == 4, "still four shards")
+    check(status == 200 and merged3["shards_merged"] == 6, "still six shards")
     check(Counter(merged3["word_counts"]) == expected, "totals unchanged after handoff")
     check({d["executor_id"] for d in merged3["shard_detail"]} == {"exec-b"},
           "every shard read from exec-b exactly once")
